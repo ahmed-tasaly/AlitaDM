@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 const STATE_EXT: &str = "alitadm";
@@ -30,7 +31,10 @@ pub struct ProgressTracker {
     pub total: AtomicU64,
     pub has_total: AtomicBool,
     pub cancelled: AtomicBool,
+    pub cancel_notify: Notify,
     pub filename: Mutex<Option<String>>,
+    /// Per-segment progress `(start, end, done)`.
+    pub segments: Mutex<Vec<(u64, u64, u64)>>,
 }
 
 impl ProgressTracker {
@@ -40,15 +44,39 @@ impl ProgressTracker {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.cancel_notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
+
+    pub async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        loop {
+            let fut = self.cancel_notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            fut.await;
+            if self.is_cancelled() {
+                return;
+            }
+        }
+    }
+}
+
+async fn wait_opt_cancelled(tracker: Option<&ProgressTracker>) {
+    match tracker {
+        Some(t) => t.wait_cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// One download job.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub url: String,
     /// Output directory (defaults to settings.download_dir).
@@ -308,6 +336,10 @@ impl Downloader {
             t.has_total.store(true, Ordering::Relaxed);
             t.downloaded
                 .store(total.load(Ordering::Relaxed), Ordering::Relaxed);
+            *t.segments.lock().unwrap() = segs
+                .iter()
+                .map(|s| (s.start, s.end, s.done.load(Ordering::Relaxed)))
+                .collect();
         }
 
         let queue: Arc<Mutex<VecDeque<usize>>> = Arc::new(Mutex::new(
@@ -338,6 +370,10 @@ impl Downloader {
                     }
                     if let Some(t) = &tracker_saver {
                         t.downloaded.store(cur, Ordering::Relaxed);
+                        *t.segments.lock().unwrap() = segs
+                            .iter()
+                            .map(|s| (s.start, s.end, s.done.load(Ordering::Relaxed)))
+                            .collect();
                     }
                     n += 1;
                     if n % 4 == 0 {
@@ -385,6 +421,10 @@ impl Downloader {
         if let Some(t) = &tracker {
             t.downloaded
                 .store(total.load(Ordering::Relaxed), Ordering::Relaxed);
+            *t.segments.lock().unwrap() = segs
+                .iter()
+                .map(|s| (s.start, s.end, s.done.load(Ordering::Relaxed)))
+                .collect();
         }
         result?;
         if segs
@@ -406,13 +446,16 @@ impl Downloader {
         bar: Option<&ProgressBar>,
         tracker: Option<Arc<ProgressTracker>>,
     ) -> Result<()> {
-        let resp = self
+        let req = self
             .client
             .get(info.final_url.clone())
             .headers(headers.clone())
-            .send()
-            .await?
-            .error_for_status()?;
+            .send();
+        let resp = tokio::select! {
+            biased;
+            _ = wait_opt_cancelled(tracker.as_deref()) => bail!("paused"),
+            r = req => r?.error_for_status()?,
+        };
         let content_len = resp.content_length();
         if let (Some(b), Some(len)) = (bar, content_len) {
             b.set_length(len);
@@ -426,12 +469,13 @@ impl Downloader {
         let timeout = Duration::from_secs(self.settings.timeout_secs);
         let mut offset = 0u64;
         loop {
-            if tracker.as_ref().is_some_and(|t| t.is_cancelled()) {
-                bail!("paused");
-            }
-            let next = tokio::time::timeout(timeout, stream.next())
-                .await
-                .map_err(|_| anyhow!("timed out"))?;
+            let next = tokio::select! {
+                biased;
+                _ = wait_opt_cancelled(tracker.as_deref()) => bail!("paused"),
+                r = tokio::time::timeout(timeout, stream.next()) => {
+                    r.map_err(|_| anyhow!("timed out"))?
+                }
+            };
             let Some(chunk) = next else { break };
             let chunk = chunk?;
             self.limiter.acquire(chunk.len()).await;
@@ -500,7 +544,11 @@ async fn worker(ctx: WorkerCtx) -> Result<()> {
                         seg.start,
                         seg.end
                     );
-                    tokio::time::sleep(backoff).await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_opt_cancelled(ctx.tracker.as_deref()) => bail!("paused"),
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
                 }
             }
         }
@@ -510,25 +558,30 @@ async fn worker(ctx: WorkerCtx) -> Result<()> {
 async fn fetch_range(ctx: &WorkerCtx, seg: &Seg) -> Result<()> {
     let done = seg.done.load(Ordering::Relaxed);
     let pos = seg.start + done;
-    let resp = ctx
+    let req = ctx
         .client
         .get(ctx.url.clone())
         .headers(ctx.headers.clone())
         .header(RANGE, format!("bytes={pos}-{}", seg.end))
-        .send()
-        .await?;
+        .send();
+    let resp = tokio::select! {
+        biased;
+        _ = wait_opt_cancelled(ctx.tracker.as_deref()) => bail!("paused"),
+        r = req => r?,
+    };
     if resp.status() != StatusCode::PARTIAL_CONTENT {
         bail!("expected 206 Partial Content, got {}", resp.status());
     }
     let mut stream = resp.bytes_stream();
     let mut offset = pos;
     loop {
-        if ctx.tracker.as_ref().is_some_and(|t| t.is_cancelled()) {
-            bail!("paused");
-        }
-        let next = tokio::time::timeout(ctx.timeout, stream.next())
-            .await
-            .map_err(|_| anyhow!("read timed out"))?;
+        let next = tokio::select! {
+            biased;
+            _ = wait_opt_cancelled(ctx.tracker.as_deref()) => bail!("paused"),
+            r = tokio::time::timeout(ctx.timeout, stream.next()) => {
+                r.map_err(|_| anyhow!("read timed out"))?
+            }
+        };
         let Some(chunk) = next else { break };
         let chunk = chunk?;
         let remaining = (seg.end + 1 - offset) as usize;
@@ -642,5 +695,20 @@ mod tests {
             }
         }
         assert!(plan_segments(0, 4, 1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_wakes_waiters() {
+        let tracker = ProgressTracker::new();
+        let t2 = tracker.clone();
+        let handle = tokio::spawn(async move {
+            t2.wait_cancelled().await;
+        });
+        tokio::task::yield_now().await;
+        tracker.cancel();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("wait_cancelled did not wake")
+            .unwrap();
     }
 }

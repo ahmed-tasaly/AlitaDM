@@ -40,7 +40,9 @@ jobs:
         run: |
           name="AlitaDM-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/alitadm${{ matrix.ext }}" README.md LICENSE "$name/"
+          cp "target/${{ matrix.target }}/release/alitadm${{ matrix.ext }}" \
+             "target/${{ matrix.target }}/release/AlitaDM${{ matrix.ext }}" \
+             README.md LICENSE "$name/"
           if [ "${{ matrix.archive }}" = zip ]; then
             7z a "$name.zip" "$name" >/dev/null
             echo "ASSET=$name.zip" >> "$GITHUB_ENV"
