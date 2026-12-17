@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AlitaDM</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="icons/icon48.png" alt="AlitaDM" width="22" height="22" />
+      <h1>AlitaDM</h1>
+    </div>
+    <span id="status-pill" class="pill offline">Offline</span>
+  </header>
+
+  <section class="card">
+    <label for="url-input">URL</label>
+    <input id="url-input" type="url" placeholder="https://example.com/file.iso" />
+    <div class="row">
+      <button id="btn-http" class="primary">Download</button>
+      <button id="btn-video">Video (yt-dlp)</button>
+    </div>
+    <p id="feedback" class="feedback"></p>
+  </section>
+
+  <section class="card">
+    <div class="toggle-row">
+      <label for="intercept-toggle">Intercept browser downloads</label>
+      <input id="intercept-toggle" type="checkbox" />
+    </div>
+    <div class="toggle-row">
+      <label for="port-input">Bridge port</label>
+      <input id="port-input" type="number" min="1024" max="65535" />
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>Active & Recent</h2>
+      <button id="btn-refresh" class="ghost">Refresh</button>
+    </div>
+    <ul id="downloads-list" class="downloads-list"></ul>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

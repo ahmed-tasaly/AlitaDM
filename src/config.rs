@@ -27,6 +27,8 @@ pub struct Settings {
     pub min_segment_size: u64,
     /// Explicit path to yt-dlp (otherwise looked up on PATH).
     pub ytdlp_path: Option<String>,
+    /// Local HTTP bridge port for the browser extension.
+    pub bridge_port: u16,
 }
 
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             user_agent: format!("AlitaDM/{}", env!("CARGO_PKG_VERSION")),
             min_segment_size: 1024 * 1024,
             ytdlp_path: None,
+            bridge_port: 47392,
         }
     }
 }

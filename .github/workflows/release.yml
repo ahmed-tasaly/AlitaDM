@@ -63,6 +63,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Package browser extension
+        run: (cd extension && zip -r ../dist/AlitaDM-browser-extension.zip .)
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt
       - name: Release notes

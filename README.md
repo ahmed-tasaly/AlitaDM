@@ -14,6 +14,7 @@
 - **Batch Queueing**: Download multiple URLs or read from a file (`-i urls.txt`) with configurable concurrency (`-j N`) and live multi-bar progress.
 - **Security & Integrity**: Optional SHA-256 verification (`--sha256`), custom HTTP headers (`-H`), HTTP/HTTPS/SOCKS5 proxy support (`--proxy`), and collision-safe file naming.
 - **Streaming Media Support**: Integrates with `yt-dlp` via `alitadm video` for video/audio downloads, format selection, playlists, and embedded subtitles.
+- **Desktop GUI & Browser Extension**: Built-in `egui`/`eframe` desktop GUI (`alitadm` / `alitadm gui`) with an embedded local HTTP bridge (`alitadm serve`) and a Manifest V3 extension (`extension/`) for Chrome, Edge, Brave, and Firefox.
 - **Cross-Platform**: Pre-built binaries and CI support for Linux, Windows, and macOS (`x86_64` and `aarch64`).
 
 ## Installation
@@ -37,6 +38,13 @@ The compiled binary is at `target/release/alitadm` (`target\release\alitadm.exe`
 ## Usage
 
 ```sh
+# Launch the desktop GUI (default when no subcommand is given)
+alitadm
+alitadm gui
+
+# Or run only the headless bridge server for the browser extension
+alitadm serve --port 47392
+
 # Download a file with 16 connections and a 5 MiB/s speed limit
 alitadm get https://example.com/big.iso -c 16 -l 5M
 
@@ -76,14 +84,22 @@ min_segment_size = 1048576
 
 Environment variables `ALITADM_DIR` and `ALITADM_PROXY` are also supported.
 
+## Browser Extension
+
+The `extension/` directory contains a Manifest V3 extension compatible with Chrome, Edge, Brave, and Firefox (`109+`):
+
+1. Start `alitadm` (GUI) or `alitadm serve` so the local bridge is listening on `127.0.0.1:47392`.
+2. **Chrome / Edge / Brave**: Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder.
+3. **Firefox**: Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `extension/manifest.json`.
+
 ## FireDM Parity
 
 | Component | FireDM (Python) | AlitaDM (Rust) |
 |---|---|---|
 | Download engine | `pycurl` multi-connection | `reqwest` + `tokio` segmented engine |
 | Streaming media | Embedded `youtube_dl` / `yt-dlp` | External `yt-dlp` CLI (`alitadm video`) |
-| Desktop GUI & systray | Tkinter | Not yet ported (CLI-first) |
-| Browser integration & scheduler | Built-in | Not yet ported |
+| Desktop GUI | Tkinter | Native `egui` / `eframe` GUI (`alitadm gui`) |
+| Browser integration | Cookies file export | Built-in HTTP bridge + MV3 extension (`extension/`) |
 
 ## License
 

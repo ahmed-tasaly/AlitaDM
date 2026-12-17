@@ -15,13 +15,37 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinSet;
 
 const STATE_EXT: &str = "alitadm";
 const PART_EXT: &str = "part";
+
+/// Thread-safe progress & cancellation handle shared with the GUI/API.
+#[derive(Debug, Default)]
+pub struct ProgressTracker {
+    pub downloaded: AtomicU64,
+    pub total: AtomicU64,
+    pub has_total: AtomicBool,
+    pub cancelled: AtomicBool,
+    pub filename: Mutex<Option<String>>,
+}
+
+impl ProgressTracker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
 
 /// One download job.
 #[derive(Debug, Clone)]
@@ -130,6 +154,16 @@ impl Downloader {
 
     /// Run the job; returns the final path.
     pub async fn download(&self, job: &Job, bar: Option<ProgressBar>) -> Result<PathBuf> {
+        self.download_tracked(job, bar, None).await
+    }
+
+    /// Run the job with an optional shared progress and cancellation tracker.
+    pub async fn download_tracked(
+        &self,
+        job: &Job,
+        bar: Option<ProgressBar>,
+        tracker: Option<Arc<ProgressTracker>>,
+    ) -> Result<PathBuf> {
         let headers = build_headers(&job.headers)?;
         let info = self.probe(job).await?;
         let dir = job
@@ -155,6 +189,15 @@ impl Downloader {
                 target = unique_path(&target);
             }
         }
+        if let Some(t) = &tracker {
+            if let Some(fname) = target.file_name().map(|s| s.to_string_lossy().into_owned()) {
+                *t.filename.lock().unwrap() = Some(fname);
+            }
+            if let Some(sz) = info.size {
+                t.total.store(sz, Ordering::Relaxed);
+                t.has_total.store(true, Ordering::Relaxed);
+            }
+        }
         let part = with_ext(&target, PART_EXT);
         let state_path = with_ext(&target, STATE_EXT);
 
@@ -173,10 +216,14 @@ impl Downloader {
                     &part,
                     &state_path,
                     bar.as_ref(),
+                    tracker.clone(),
                 )
                 .await?
             }
-            _ => self.single(&info, &headers, &part, bar.as_ref()).await?,
+            _ => {
+                self.single(&info, &headers, &part, bar.as_ref(), tracker.clone())
+                    .await?
+            }
         }
 
         tokio::fs::rename(&part, &target)
@@ -210,6 +257,7 @@ impl Downloader {
         part: &Path,
         state_path: &Path,
         bar: Option<&ProgressBar>,
+        tracker: Option<Arc<ProgressTracker>>,
     ) -> Result<()> {
         let segs: Vec<Arc<Seg>> = match load_state(state_path, &info.final_url, size, &info.etag) {
             Some(st) if part.exists() => st
@@ -255,6 +303,12 @@ impl Downloader {
             b.set_length(size);
             b.set_position(total.load(Ordering::Relaxed));
         }
+        if let Some(t) = &tracker {
+            t.total.store(size, Ordering::Relaxed);
+            t.has_total.store(true, Ordering::Relaxed);
+            t.downloaded
+                .store(total.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
 
         let queue: Arc<Mutex<VecDeque<usize>>> = Arc::new(Mutex::new(
             segs.iter()
@@ -272,13 +326,18 @@ impl Downloader {
             let etag = info.etag.clone();
             let path = state_path.to_path_buf();
             let bar = bar.cloned();
+            let tracker_saver = tracker.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(250));
                 let mut n = 0u32;
                 loop {
                     tick.tick().await;
+                    let cur = total.load(Ordering::Relaxed);
                     if let Some(b) = &bar {
-                        b.set_position(total.load(Ordering::Relaxed));
+                        b.set_position(cur);
+                    }
+                    if let Some(t) = &tracker_saver {
+                        t.downloaded.store(cur, Ordering::Relaxed);
                     }
                     n += 1;
                     if n % 4 == 0 {
@@ -302,6 +361,7 @@ impl Downloader {
                 limiter: self.limiter.clone(),
                 retries: self.settings.retries,
                 timeout: Duration::from_secs(self.settings.timeout_secs),
+                tracker: tracker.clone(),
             };
             set.spawn(worker(ctx));
         }
@@ -322,6 +382,10 @@ impl Downloader {
         if let Some(b) = bar {
             b.set_position(total.load(Ordering::Relaxed));
         }
+        if let Some(t) = &tracker {
+            t.downloaded
+                .store(total.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         result?;
         if segs
             .iter()
@@ -340,6 +404,7 @@ impl Downloader {
         headers: &HeaderMap,
         part: &Path,
         bar: Option<&ProgressBar>,
+        tracker: Option<Arc<ProgressTracker>>,
     ) -> Result<()> {
         let resp = self
             .client
@@ -348,14 +413,22 @@ impl Downloader {
             .send()
             .await?
             .error_for_status()?;
-        if let (Some(b), Some(len)) = (bar, resp.content_length()) {
+        let content_len = resp.content_length();
+        if let (Some(b), Some(len)) = (bar, content_len) {
             b.set_length(len);
+        }
+        if let (Some(t), Some(len)) = (&tracker, content_len) {
+            t.total.store(len, Ordering::Relaxed);
+            t.has_total.store(true, Ordering::Relaxed);
         }
         let file = File::create(part)?;
         let mut stream = resp.bytes_stream();
         let timeout = Duration::from_secs(self.settings.timeout_secs);
         let mut offset = 0u64;
         loop {
+            if tracker.as_ref().is_some_and(|t| t.is_cancelled()) {
+                bail!("paused");
+            }
             let next = tokio::time::timeout(timeout, stream.next())
                 .await
                 .map_err(|_| anyhow!("timed out"))?;
@@ -367,6 +440,9 @@ impl Downloader {
             offset += chunk.len() as u64;
             if let Some(b) = bar {
                 b.set_position(offset);
+            }
+            if let Some(t) = &tracker {
+                t.downloaded.store(offset, Ordering::Relaxed);
             }
         }
         file.sync_all().ok();
@@ -385,19 +461,29 @@ struct WorkerCtx {
     limiter: Arc<RateLimiter>,
     retries: u32,
     timeout: Duration,
+    tracker: Option<Arc<ProgressTracker>>,
 }
 
 async fn worker(ctx: WorkerCtx) -> Result<()> {
     loop {
+        if ctx.tracker.as_ref().is_some_and(|t| t.is_cancelled()) {
+            bail!("paused");
+        }
         let idx = ctx.queue.lock().unwrap().pop_front();
         let Some(idx) = idx else { return Ok(()) };
         let seg = ctx.segs[idx].clone();
         let mut failures = 0u32;
         while seg.done.load(Ordering::Relaxed) < seg.len() {
+            if ctx.tracker.as_ref().is_some_and(|t| t.is_cancelled()) {
+                bail!("paused");
+            }
             let before = seg.done.load(Ordering::Relaxed);
             match fetch_range(&ctx, &seg).await {
                 Ok(()) => {}
                 Err(e) => {
+                    if ctx.tracker.as_ref().is_some_and(|t| t.is_cancelled()) {
+                        return Err(e);
+                    }
                     if seg.done.load(Ordering::Relaxed) > before {
                         failures = 0; // made progress, so the connection is basically healthy
                     }
@@ -437,6 +523,9 @@ async fn fetch_range(ctx: &WorkerCtx, seg: &Seg) -> Result<()> {
     let mut stream = resp.bytes_stream();
     let mut offset = pos;
     loop {
+        if ctx.tracker.as_ref().is_some_and(|t| t.is_cancelled()) {
+            bail!("paused");
+        }
         let next = tokio::time::timeout(ctx.timeout, stream.next())
             .await
             .map_err(|_| anyhow!("read timed out"))?;

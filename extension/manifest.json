@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "AlitaDM Browser Integration",
+  "version": "2026.12.17",
+  "description": "Send browser downloads and streaming media directly to AlitaDM.",
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "storage",
+    "activeTab",
+    "notifications"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AlitaDM",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "alitadm@ahmed-tasaly.github.io",
+      "strict_min_version": "109.0"
+    }
+  }
+}

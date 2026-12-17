@@ -1,3 +1,6 @@
+use alitadm::gui::run_gui;
+use alitadm::manager::DownloadManager;
+use alitadm::server;
 use alitadm::util::{format_bytes, parse_size};
 use alitadm::video::{download_video, VideoOptions};
 use alitadm::{Downloader, Job, Settings};
@@ -19,11 +22,19 @@ struct Cli {
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     verbose: u8,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Launch the desktop GUI (default when no subcommand is given).
+    Gui,
+    /// Run the headless local HTTP bridge for browser extensions.
+    Serve {
+        /// Port to listen on (defaults to settings.bridge_port).
+        #[arg(short, long)]
+        port: Option<u16>,
+    },
     /// Download one or more files over HTTP(S).
     Get(GetArgs),
     /// Download a video/audio from a streaming site (needs yt-dlp).
@@ -149,8 +160,7 @@ fn bar_style() -> ProgressStyle {
     .progress_chars("=> ")
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
     let level = match cli.verbose {
         0 => "warn",
@@ -164,15 +174,33 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
 
-    if let Err(e) = run(cli).await {
+    let res = match cli.cmd.unwrap_or(Cmd::Gui) {
+        Cmd::Gui => Settings::load().and_then(run_gui),
+        cmd => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(run_async(cmd))),
+    };
+
+    if let Err(e) = res {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run_async(cmd: Cmd) -> Result<()> {
     let mut settings = Settings::load()?;
-    match cli.cmd {
+    match cmd {
+        Cmd::Gui => unreachable!(),
+        Cmd::Serve { port } => {
+            let port = port.unwrap_or(settings.bridge_port);
+            let mgr = DownloadManager::new(tokio::runtime::Handle::current(), settings);
+            tokio::select! {
+                r = server::serve(mgr, port) => r?,
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
         Cmd::Config { action } => match action.unwrap_or(ConfigAction::Show) {
             ConfigAction::Show => println!("{}", toml::to_string_pretty(&settings)?),
             ConfigAction::Path => println!(
